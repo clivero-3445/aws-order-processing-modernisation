@@ -1,0 +1,9 @@
+{
+  "requests": 30,
+  "successful": 30,
+  "averageMs": 2310,
+  "p50Ms": 1333,
+  "p95Ms": 5825,
+  "p99Ms": 5828,
+  "maximumMs": 5828
+}
