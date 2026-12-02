@@ -1,0 +1,417 @@
+{
+  "Comment": "Lab 2.12 - Circuit breaker with HALF_OPEN recovery",
+  "StartAt": "GetCircuitState",
+  "States": {
+    "GetCircuitState": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:getItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "ConsistentRead": true
+      },
+      "ResultPath": "$.circuit",
+      "Next": "CheckCircuitState"
+    },
+    "CheckCircuitState": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.circuit.Item.circuitState.S",
+          "StringEquals": "CLOSED",
+          "Next": "InvokeEmailProvider"
+        },
+        {
+          "Variable": "$.circuit.Item.circuitState.S",
+          "StringEquals": "OPEN",
+          "Next": "WaitForRecovery"
+        }
+      ],
+      "Default": "CircuitBlocked"
+    },
+    "WaitForRecovery": {
+      "Type": "Wait",
+      "Seconds": 5,
+      "Next": "AcquireRecoveryProbe"
+    },
+    "AcquireRecoveryProbe": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET #st = :half, probeToken = :token",
+        "ConditionExpression": "#st = :open AND openedAtIso = :observed",
+        "ExpressionAttributeNames": {
+          "#st": "circuitState"
+        },
+        "ExpressionAttributeValues": {
+          ":half": {
+            "S": "HALF_OPEN"
+          },
+          ":open": {
+            "S": "OPEN"
+          },
+          ":token": {
+            "S.$": "$$.Execution.Id"
+          },
+          ":observed": {
+            "S.$": "$.circuit.Item.openedAtIso.S"
+          }
+        }
+      },
+      "ResultPath": "$.probeClaim",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "ResultPath": "$.probeClaimError",
+          "Next": "CircuitBlocked"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.probeClaimError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "InvokeRecoveryProbe"
+    },
+    "InvokeRecoveryProbe": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "arn:aws:lambda:eu-west-2:123456789012:function:email-provider-simulator-dev",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.probeResponse",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "EmailProviderUnavailable"
+          ],
+          "ResultPath": "$.probeError",
+          "Next": "ReopenCircuit"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.probeError",
+          "Next": "ReopenCircuitAfterTechnicalFailure"
+        }
+      ],
+      "Next": "CloseCircuit"
+    },
+    "CloseCircuit": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET #st = :closed, consecutiveFailures = :zero REMOVE probeToken, openedAtIso",
+        "ConditionExpression": "#st = :half AND probeToken = :token",
+        "ExpressionAttributeNames": {
+          "#st": "circuitState"
+        },
+        "ExpressionAttributeValues": {
+          ":closed": {
+            "S": "CLOSED"
+          },
+          ":half": {
+            "S": "HALF_OPEN"
+          },
+          ":zero": {
+            "N": "0"
+          },
+          ":token": {
+            "S.$": "$$.Execution.Id"
+          }
+        }
+      },
+      "ResultPath": "$.closeResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.closeError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "ProviderSucceeded"
+    },
+    "ReopenCircuit": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET #st = :open, openedAtIso = :openedAt REMOVE probeToken",
+        "ConditionExpression": "#st = :half AND probeToken = :token",
+        "ExpressionAttributeNames": {
+          "#st": "circuitState"
+        },
+        "ExpressionAttributeValues": {
+          ":open": {
+            "S": "OPEN"
+          },
+          ":half": {
+            "S": "HALF_OPEN"
+          },
+          ":token": {
+            "S.$": "$$.Execution.Id"
+          },
+          ":openedAt": {
+            "S.$": "$$.State.EnteredTime"
+          }
+        }
+      },
+      "ResultPath": "$.reopenResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.reopenError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "ProviderFailed"
+    },
+    "ReopenCircuitAfterTechnicalFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET #st = :open, openedAtIso = :openedAt REMOVE probeToken",
+        "ConditionExpression": "#st = :half AND probeToken = :token",
+        "ExpressionAttributeNames": {
+          "#st": "circuitState"
+        },
+        "ExpressionAttributeValues": {
+          ":open": {
+            "S": "OPEN"
+          },
+          ":half": {
+            "S": "HALF_OPEN"
+          },
+          ":token": {
+            "S.$": "$$.Execution.Id"
+          },
+          ":openedAt": {
+            "S.$": "$$.State.EnteredTime"
+          }
+        }
+      },
+      "ResultPath": "$.reopenResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.reopenError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "TechnicalFailure"
+    },
+    "InvokeEmailProvider": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "arn:aws:lambda:eu-west-2:123456789012:function:email-provider-simulator-dev",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.providerResponse",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "EmailProviderUnavailable"
+          ],
+          "ResultPath": "$.providerError",
+          "Next": "RecordProviderFailure"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.providerError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "RecordProviderSuccess"
+    },
+    "RecordProviderFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET consecutiveFailures = consecutiveFailures + :one",
+        "ConditionExpression": "attribute_exists(providerId) AND circuitState = :closed",
+        "ExpressionAttributeValues": {
+          ":one": {
+            "N": "1"
+          },
+          ":closed": {
+            "S": "CLOSED"
+          }
+        },
+        "ReturnValues": "ALL_NEW"
+      },
+      "ResultPath": "$.failureUpdate",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.failureError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "AttemptOpenCircuit"
+    },
+    "AttemptOpenCircuit": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET #st = :open, openedAtIso = :openedAt",
+        "ConditionExpression": "attribute_exists(providerId) AND #st = :closed AND consecutiveFailures >= :threshold",
+        "ExpressionAttributeNames": {
+          "#st": "circuitState"
+        },
+        "ExpressionAttributeValues": {
+          ":open": {
+            "S": "OPEN"
+          },
+          ":closed": {
+            "S": "CLOSED"
+          },
+          ":threshold": {
+            "N": "3"
+          },
+          ":openedAt": {
+            "S.$": "$$.State.EnteredTime"
+          }
+        }
+      },
+      "ResultPath": "$.circuitUpdate",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "ResultPath": "$.thresholdCheck",
+          "Next": "ProviderFailed"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.updateError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "ProviderFailed"
+    },
+    "RecordProviderSuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "email-provider-circuit-dev",
+        "Key": {
+          "providerId": {
+            "S": "primary-email-provider"
+          }
+        },
+        "UpdateExpression": "SET consecutiveFailures = :zero",
+        "ConditionExpression": "attribute_exists(providerId) AND circuitState = :closed",
+        "ExpressionAttributeValues": {
+          ":zero": {
+            "N": "0"
+          },
+          ":closed": {
+            "S": "CLOSED"
+          }
+        }
+      },
+      "ResultPath": "$.successUpdate",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.successError",
+          "Next": "TechnicalFailure"
+        }
+      ],
+      "Next": "ProviderSucceeded"
+    },
+    "ProviderSucceeded": {
+      "Type": "Pass",
+      "Result": {
+        "outcome": "PROVIDER_SUCCEEDED"
+      },
+      "ResultPath": "$.result",
+      "End": true
+    },
+    "ProviderFailed": {
+      "Type": "Pass",
+      "Result": {
+        "outcome": "PROVIDER_UNAVAILABLE"
+      },
+      "ResultPath": "$.result",
+      "End": true
+    },
+    "CircuitBlocked": {
+      "Type": "Pass",
+      "Result": {
+        "outcome": "CIRCUIT_BLOCKED"
+      },
+      "ResultPath": "$.result",
+      "End": true
+    },
+    "TechnicalFailure": {
+      "Type": "Pass",
+      "Result": {
+        "outcome": "TECHNICAL_FAILURE"
+      },
+      "ResultPath": "$.result",
+      "End": true
+    }
+  }
+}

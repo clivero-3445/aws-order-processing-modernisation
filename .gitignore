@@ -17,3 +17,18 @@ Thumbs.db
 
 # AWS credentials and local configuration
 .aws/
+
+
+# Local SQLite databases and associated files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Generated local test data
+tests/data/dual-write-order.json
+
+# Temporary and backup files
+*.tmp
+*.bak
